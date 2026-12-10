@@ -374,8 +374,9 @@ static int getSSLcertificate(pfwl_state_t* state,
     size_t scratchpad_start = state->scratchpad_next_byte;
 
     if(handshake_msg_type == SERVER_HELLO || handshake_msg_type == CLIENT_HELLO){
-      if(pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE) ||
-         pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3)){
+      if(data_length >= 11 &&
+         (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE) ||
+          pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3))){
         uint16_t vernum = ntohs(get_u16(payload, 9));
         pfwl_field_number_set(fields, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE, vernum);
         if(pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3)){
@@ -423,6 +424,10 @@ static int getSSLcertificate(pfwl_state_t* state,
 
               // len = pfwl_min(server_len-begin, buffer_len-1);
               len = buffer_len-1;
+              /* Never copy past the end of the packet (the check above only covers server_len bytes). */
+              if((size_t) len > data_length - ((size_t) i + 4 + begin)){
+                len = (u_int8_t)(data_length - ((size_t) i + 4 + begin));
+              }
               strncpy(buffer, &server_name[begin], len);
               buffer[len] = '\0';
 
@@ -461,7 +466,7 @@ static int getSSLcertificate(pfwl_state_t* state,
           u_int16_t session_id_len = payload[base_offset];
 
           // TODO: Replace ssl_length with data_length, and if checks are not satisfied manage segmentation
-          if((session_id_len+base_offset+2) <= ssl_length) {
+          if((session_id_len+base_offset+2) <= ssl_length && (size_t)(session_id_len+base_offset+3) <= data_length) {
             int offset;
             u_int16_t cypher_len;
             uint cypher_offset;
@@ -482,7 +487,7 @@ static int getSSLcertificate(pfwl_state_t* state,
               if(cypher_len){                
                 char* cyphers = state->scratchpad + state->scratchpad_next_byte;
                 size_t cyphers_next_char = 0;
-                for(uint i = 0; i < cypher_len; i += 2){
+                for(uint i = 0; i < cypher_len && (size_t)(cypher_offset + i + 2) <= data_length; i += 2){
                   uint16_t cypher_id = ntohs(get_u16(payload, cypher_offset + i));
                   if(!is_grease(cypher_id)){
                     cyphers_next_char += sprintf(cyphers + cyphers_next_char, "%d-", cypher_id);
@@ -508,7 +513,7 @@ static int getSSLcertificate(pfwl_state_t* state,
 
             // Here we are sure we saw the client certificate
 
-            if(offset < ssl_length) {
+            if(offset < ssl_length && (size_t) offset + 1 < data_length) {
               u_int16_t compression_len;
               u_int16_t extensions_len;
 
@@ -523,7 +528,7 @@ static int getSSLcertificate(pfwl_state_t* state,
               // offset += compression_len + 3;
               offset += compression_len;
 
-              if(offset < ssl_length) {
+              if(offset < ssl_length && (size_t) offset + 2 <= data_length) {
                 extensions_len = ntohs(*((u_int16_t*)&payload[offset]));
                 offset += 2;
 
