@@ -59,16 +59,22 @@ uint8_t check_stun(pfwl_state_t *state, const unsigned char *app_data,
                   size_t data_length, pfwl_dissection_info_t *pkt_info,
                   pfwl_flow_info_private_t *flow_info_private) {
   struct stun_header* stun_packet = (struct stun_header*) app_data;
+  if(data_length < sizeof(struct stun_header)){
+    return PFWL_PROTOCOL_NO_MATCHES;
+  }
   if(stun_packet->zeros == 0 &&
      stun_packet->magic_cookie == STUN_MAGIC_COOKIE){
     if(pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_STUN_MAPPED_ADDRESS)      ||
        pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_STUN_MAPPED_ADDRESS_PORT)){
       size_t offset = sizeof(struct stun_header);
-      while(offset < data_length){
+      while(offset + 4 <= data_length){
         uint16_t type = get_u16(app_data, offset);
         uint16_t length = ntohs(get_u16(app_data, offset + 2));
         if(type == STUN_MAPPED_ADDRESS ||
            type == STUN_XOR_MAPPED_ADDRESS){
+          if(offset + 4 + 8 > data_length){
+            break; // no room for reserved/family/port/IPv4 address
+          }
           uint8_t family = app_data[offset + 5];
           uint16_t port = ntohs(get_u16(app_data, offset + 6));
           size_t addr_len = 0;
@@ -83,6 +89,9 @@ uint8_t check_stun(pfwl_state_t *state, const unsigned char *app_data,
             inet_ntop(AF_INET, &in, flow_info_private->stun_mapped_address, sizeof(flow_info_private->stun_mapped_address));
           }else{
             // IPv6
+            if(offset + 4 + 20 > data_length){
+              break; // no room for reserved/family/port/IPv6 address
+            }
             addr_len = 16;
             struct in6_addr in;
             memcpy(in.__in6_u.__u6_addr8, app_data + offset + 8, 16);
