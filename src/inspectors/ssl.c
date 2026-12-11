@@ -155,12 +155,20 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
   size_t ellpoints_offset = 0;
   uint8_t ellcurves_present = 0;
   uint8_t ellpoints_present = 0;
+  size_t ellcurves_avail = 0;
+  size_t ellpoints_avail = 0;
   while(extension_offset < extensions_len) {
   	if(offset + extension_offset > data_length){
   		*next_server_extension = offset + extension_offset - data_length;
   		*remaining_extension_len = extensions_len - extension_offset;
   		return 2;
   	}
+    /* The 4-byte extension header (id, len) must lie inside this packet. */
+    if((size_t) offset + extension_offset + 4 > data_length){
+      *next_server_extension = 0;
+      *remaining_extension_len = 0;
+      return 2;
+    }
     u_int16_t extension_id, extension_len;
 
     extension_id = ntohs(*((u_int16_t*)&payload[offset+extension_offset]));
@@ -179,12 +187,16 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
       extensions_next_char += sprintf(extensions + extensions_next_char, "%d-", extension_id);
     }
 
-    // TODO Check that offset + extension_offset + extension_len < data_length
+    /* Bytes of this extension that are really inside the packet (extension_len is attacker-controlled). */
+    size_t ext_avail = data_length - (offset + extension_offset);
+    if(extension_len < ext_avail){
+      ext_avail = extension_len;
+    }
     if(extension_id == 0) {
       u_int begin = 0,len;
       char *server_name = (char*)&payload[offset+extension_offset];
 
-      while(begin < extension_len) {
+      while(begin < ext_avail) {
         if((!pfwl_isprint(server_name[begin]))
            || pfwl_ispunct(server_name[begin])
            || pfwl_isspace(server_name[begin]))
@@ -193,7 +205,7 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
           break;
       }
 
-      len = (u_int)PFWL_MIN(extension_len-begin, buffer_len-1);
+      len = (u_int)PFWL_MIN(ext_avail-begin, (size_t)(buffer_len-1));
       strncpy(buffer, &server_name[begin], len);
       buffer[len] = '\0';
       stripCertificateTrailer(buffer, (int*) &buffer_len);
@@ -202,14 +214,16 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
 #endif
       // Do not set from buffer since is allocated on stack.
       pfwl_field_string_set(fields, PFWL_FIELDS_L7_SSL_SNI, (const unsigned char*) &server_name[begin], buffer_len);
-    }else if(extension_id == 10 && extension_len > 2){
+    }else if(extension_id == 10 && extension_len > 2 && ext_avail > 2){
       // Elliptic curves
       ellcurves_present = 1;
       ellcurves_offset = extension_offset;
-    }else if(extension_id == 11 && extension_len > 2){
+      ellcurves_avail = ext_avail;
+    }else if(extension_id == 11 && extension_len > 2 && ext_avail > 2){
       // EllipticCurvePointFormat
       ellpoints_present = 1;
       ellpoints_offset = extension_offset;
+      ellpoints_avail = ext_avail;
     }
 
     extension_offset += extension_len;
@@ -239,12 +253,15 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
   if((pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_ELLIPTIC_CURVES) ||
       pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3))){
     if(ellcurves_present){
-      u_int16_t ell_curves_len = ntohs(get_u16(payload, offset + ellcurves_offset));
-      uint16_t next_curve = 0;
+      uint32_t ell_curves_len = ntohs(get_u16(payload, offset + ellcurves_offset));
+      if(ell_curves_len > ellcurves_avail - 2){
+        ell_curves_len = ellcurves_avail - 2; // list length is attacker-controlled: stay inside the extension that is in the packet
+      }
+      uint32_t next_curve = 0;
       char* curves = state->scratchpad + state->scratchpad_next_byte;
       size_t curves_next_char = 0;
       ellcurves_offset += 2; // Skip the length
-      while(next_curve < ell_curves_len){
+      while(next_curve + 2 <= ell_curves_len){
         uint16_t curve_id = ntohs(get_u16(payload, offset + ellcurves_offset + next_curve));
         if(!is_grease(curve_id)){
           curves_next_char += sprintf(curves + curves_next_char, "%d-", curve_id);
@@ -272,8 +289,11 @@ static int processExtensions(pfwl_state_t* state, pfwl_flow_info_private_t* flow
   if((pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_ELLIPTIC_CURVES_POINT_FMTS) ||
       pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3))){
     if(ellpoints_present){
-      uint8_t ell_points_len = get_u8(payload, offset + ellpoints_offset);
-      uint16_t next_point = 0;
+      uint32_t ell_points_len = get_u8(payload, offset + ellpoints_offset);
+      if(ell_points_len > ellpoints_avail - 1){
+        ell_points_len = ellpoints_avail - 1;
+      }
+      uint32_t next_point = 0;
       char* points = state->scratchpad + state->scratchpad_next_byte;
       size_t points_next_char = 0;
       ellpoints_offset += 1; // Skip the length
@@ -354,8 +374,9 @@ static int getSSLcertificate(pfwl_state_t* state,
     size_t scratchpad_start = state->scratchpad_next_byte;
 
     if(handshake_msg_type == SERVER_HELLO || handshake_msg_type == CLIENT_HELLO){
-      if(pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE) ||
-         pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3)){
+      if(data_length >= 11 &&
+         (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE) ||
+          pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3))){
         uint16_t vernum = ntohs(get_u16(payload, 9));
         pfwl_field_number_set(fields, PFWL_FIELDS_L7_SSL_VERSION_HANDSHAKE, vernum);
         if(pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SSL_JA3)){
@@ -403,6 +424,10 @@ static int getSSLcertificate(pfwl_state_t* state,
 
               // len = pfwl_min(server_len-begin, buffer_len-1);
               len = buffer_len-1;
+              /* Never copy past the end of the packet (the check above only covers server_len bytes). */
+              if((size_t) len > data_length - ((size_t) i + 4 + begin)){
+                len = (u_int8_t)(data_length - ((size_t) i + 4 + begin));
+              }
               strncpy(buffer, &server_name[begin], len);
               buffer[len] = '\0';
 
@@ -441,7 +466,7 @@ static int getSSLcertificate(pfwl_state_t* state,
           u_int16_t session_id_len = payload[base_offset];
 
           // TODO: Replace ssl_length with data_length, and if checks are not satisfied manage segmentation
-          if((session_id_len+base_offset+2) <= ssl_length) {
+          if((session_id_len+base_offset+2) <= ssl_length && (size_t)(session_id_len+base_offset+3) <= data_length) {
             int offset;
             u_int16_t cypher_len;
             uint cypher_offset;
@@ -462,7 +487,7 @@ static int getSSLcertificate(pfwl_state_t* state,
               if(cypher_len){                
                 char* cyphers = state->scratchpad + state->scratchpad_next_byte;
                 size_t cyphers_next_char = 0;
-                for(uint i = 0; i < cypher_len; i += 2){
+                for(uint i = 0; i < cypher_len && (size_t)(cypher_offset + i + 2) <= data_length; i += 2){
                   uint16_t cypher_id = ntohs(get_u16(payload, cypher_offset + i));
                   if(!is_grease(cypher_id)){
                     cyphers_next_char += sprintf(cyphers + cyphers_next_char, "%d-", cypher_id);
@@ -488,7 +513,7 @@ static int getSSLcertificate(pfwl_state_t* state,
 
             // Here we are sure we saw the client certificate
 
-            if(offset < ssl_length) {
+            if(offset < ssl_length && (size_t) offset + 1 < data_length) {
               u_int16_t compression_len;
               u_int16_t extensions_len;
 
@@ -503,7 +528,7 @@ static int getSSLcertificate(pfwl_state_t* state,
               // offset += compression_len + 3;
               offset += compression_len;
 
-              if(offset < ssl_length) {
+              if(offset < ssl_length && (size_t) offset + 2 <= data_length) {
                 extensions_len = ntohs(*((u_int16_t*)&payload[offset]));
                 offset += 2;
 

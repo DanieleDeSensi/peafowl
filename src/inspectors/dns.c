@@ -79,7 +79,7 @@ static inline uint8_t getBits(uint16_t x, uint p, uint n) {
    #param const unsigned char*
    @return the length of the pointer name server
 **/
-uint16_t get_NS_len(const unsigned char *p) {
+uint16_t get_NS_len(const unsigned char *p, const unsigned char *end) {
   const unsigned char *q = p;
   /**
      Note:
@@ -87,7 +87,11 @@ uint16_t get_NS_len(const unsigned char *p) {
      i.e. .a.ns.joker == [01] 61 [02] 6e 73 [05] 6a 6f 6b 65 72
    **/
   do {
+    if (q >= end)
+      return 0;
     q += (*q + 1); // move the pointer of *q value +1
+    if (q >= end)
+      return 0;
   } while ((*q != 0xc0) && (*q != 0x00));
 
   return (uint16_t)(q - p);
@@ -195,6 +199,8 @@ uint8_t check_dns(pfwl_state_t *state, const unsigned char *app_data,
 
     // pointer to beginning of queries section
     const unsigned char *pq = app_data + sizeof(struct dns_header);
+    // one past the last byte of the packet: every read below is bounded by it
+    const unsigned char *const pend = app_data + data_length;
 
     // init
     memset(&(flow_info_private->dns_informations), 0,
@@ -223,9 +229,11 @@ uint8_t check_dns(pfwl_state_t *state, const unsigned char *app_data,
         // check name server field
           if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_DNS_NAME_SRV)) {
             const unsigned char* temp = (const unsigned char*)(pq + 1);
-            const char* r = strchr((const char*)pq + 1, '\0');
-            pfwl_field_string_set(extracted_fields, PFWL_FIELDS_L7_DNS_NAME_SRV,
-                                  temp, (const unsigned char*)r - temp);
+            const unsigned char* r =
+                (pq + 1 < pend) ? memchr(temp, '\0', pend - temp) : NULL;
+            if (r)
+              pfwl_field_string_set(extracted_fields, PFWL_FIELDS_L7_DNS_NAME_SRV,
+                                    temp, r - temp);
           }
       }
     }
@@ -246,9 +254,14 @@ uint8_t check_dns(pfwl_state_t *state, const unsigned char *app_data,
       if (accuracy == PFWL_DISSECTOR_ACCURACY_HIGH && is_valid) {
         // sfhift of Query section
         const unsigned char *temp = (const unsigned char *) (pq);
-        char *r = strchr((const char *) pq, '\0');
-        pq += ((const unsigned char *) r - temp + 1) +
-              4; // end of Name + Type(2) + Class(2)
+        const unsigned char *r = memchr(temp, '\0', pend - temp);
+        // end of Name + Type(2) + Class(2); the rest of the section needs
+        // at least this much, else there is nothing further to extract
+        if (!r || (size_t) (pend - r) < 1 + 4) {
+          pq = pend;
+        } else {
+          pq += ((const unsigned char *) r - temp + 1) + 4;
+        }
 
         // check name server IP
         if (pfwl_protocol_field_required(state, flow_info_private,PFWL_FIELDS_L7_DNS_NS_IP_1) && is_name_server) {
@@ -260,16 +273,26 @@ uint8_t check_dns(pfwl_state_t *state, const unsigned char *app_data,
           uint8_t i = 0;
           do {
             // Answer section
-            if (*pq == 0xc0)
+            if (pq >= pend)
+              break;
+            if (pend - pq >= 2 && *pq == 0xc0)
               pq += 2; // Name is just a pointer of Name in query section
 
-            // Answer Type
+            // Answer Type + CLASS(2) + TTL(4) + RDLENGTH(2)
+            if (pend - pq < 10) {
+              pq = pend;
+              break;
+            }
             uint16_t type = pq[1] + (pq[0] << 8);
             dns_info->aType = type;
 
             pq += 8; // TYPE(2) + CLASS(2) + TTL(4)
             uint16_t data_len = pq[1] + (pq[0] << 8);
             pq += 2; // shift data length(2)
+            if (data_len > (size_t) (pend - pq)) {
+              pq = pend;
+              break;
+            }
 
             // update s and len for the field
             if (dns_info->aType != CNAME) {
@@ -293,31 +316,44 @@ uint8_t check_dns(pfwl_state_t *state, const unsigned char *app_data,
           /** Answer field(s) present: skip all these sections **/
           if (is_name_server) {
             while (dns_header->answ_count) {
+              if (pend - pq < 12) {
+                pq = pend;
+                break;
+              }
               pq += 10; // NPTR(2) + TYPE(2) + CLASS(2) + TTL(4)
               uint16_t data_len = pq[1] + (pq[0] << 8);
               pq += 2; // Data LEN(2)
+              if (data_len > (size_t) (pend - pq)) {
+                pq = pend;
+                break;
+              }
               pq += data_len;
               --dns_header->answ_count;
             }
           }
           /* PARSE AUTHORITY FIELDS */
-          if (*pq == 0xc0)
+          if (pend - pq >= 2 && *pq == 0xc0)
             pq += 2; // Name is just a pointer of Name in query section
 
-          // Auth Type
-          uint16_t type = pq[1] + (pq[0] << 8);
-          dns_info->authType = type;
+          // Auth Type + CLASS(2) + TTL(4) + RDLENGTH(2)
+          if (pend - pq >= 10) {
+            uint16_t type = pq[1] + (pq[0] << 8);
+            dns_info->authType = type;
 
-          pq += 8; // TYPE(2) + CLASS(2) + TTL(4)
-          uint16_t data_len = pq[1] + (pq[0] << 8);
-          pq += 2; // Data LEN(2)
+            pq += 8; // TYPE(2) + CLASS(2) + TTL(4)
+            uint16_t data_len = pq[1] + (pq[0] << 8);
+            pq += 2; // Data LEN(2)
 
-          if (type == SOA) {
-            pfwl_field_string_set(extracted_fields, PFWL_FIELDS_L7_DNS_AUTH_SRV,
-                                  pq + 1, get_NS_len(pq));
-          } else {
-            pfwl_field_string_set(extracted_fields, PFWL_FIELDS_L7_DNS_AUTH_SRV,
-                                  pq, data_len);
+            if (type == SOA) {
+              uint16_t ns_len = (pq + 1 < pend) ? get_NS_len(pq, pend) : 0;
+              if (ns_len && ns_len <= pend - (pq + 1))
+                pfwl_field_string_set(extracted_fields,
+                                      PFWL_FIELDS_L7_DNS_AUTH_SRV, pq + 1,
+                                      ns_len);
+            } else if (data_len <= (size_t) (pend - pq)) {
+              pfwl_field_string_set(extracted_fields,
+                                    PFWL_FIELDS_L7_DNS_AUTH_SRV, pq, data_len);
+            }
           }
         }
       }

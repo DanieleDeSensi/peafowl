@@ -70,6 +70,7 @@ The following people contributed to Peafowl:
 - QXIP B.V. (http://qxip.net/) sponsored the development of some Peafowl features (e.g. SIP, RTP, RTCP dissectors and others)
 - CounterFlowAI (https://www.counterflow.ai/) sponsored the development of some Peafowl features (e.g. TCP statistics)
 - David Cluytens (https://github.com/cldavid): QUIC5 dissector
+- Deus Rex research team, Cyrex (research@deusrex.ai): bounds checks in the packet parsers
 
 I would like to thank Prof. Marco Danelutto, Dr. Luca Deri and Dr. Massimo Torquati for their essential help and
 valuable advices.

@@ -37,6 +37,29 @@
 #include "quic_tls13.h"
 #include "quic_utils.h"
 #include "quic_ssl_utils.h"
+#include <stdarg.h>
+
+#define JA3_STRING_MAX 1024
+
+/* Bounded append to the JA3 string: never writes past JA3_STRING_MAX bytes (NUL included). */
+static void ja3_append(unsigned char *ja3_string, size_t *ja3_string_len, const char *fmt, ...) {
+	va_list ap;
+	if(*ja3_string_len >= JA3_STRING_MAX - 1) {
+		*ja3_string_len = JA3_STRING_MAX - 1;
+		return;
+	}
+	va_start(ap, fmt);
+	int n = vsnprintf((char *)ja3_string + *ja3_string_len, JA3_STRING_MAX - *ja3_string_len, fmt, ap);
+	va_end(ap);
+	if(n < 0) {
+		return;
+	}
+	if((size_t)n >= JA3_STRING_MAX - *ja3_string_len) {
+		*ja3_string_len = JA3_STRING_MAX - 1;
+	} else {
+		*ja3_string_len += (size_t)n;
+	}
+}
 
 /*
  *	 GREASE_TABLE Ref: 
@@ -159,7 +182,7 @@ void tls13_parse_extensions(pfwl_state_t *state, const unsigned char *data, size
 			default:
 				break;
 		}	
-		*ja3_string_len += sprintf(ja3_string + *ja3_string_len, "%u-", TLVtype);
+		ja3_append(ja3_string, ja3_string_len, "%u-", TLVtype);
 
 	}
 	if (len) {
@@ -169,7 +192,7 @@ void tls13_parse_extensions(pfwl_state_t *state, const unsigned char *data, size
 
 uint8_t check_tls13(pfwl_state_t *state, const unsigned char *tls_data, size_t tls_data_length, pfwl_dissection_info_t *pkt_info, pfwl_flow_info_private_t *flow_info_private) {
 	/* Finger printing */
-	unsigned char ja3_string[1024];
+	unsigned char ja3_string[JA3_STRING_MAX];
 	size_t ja3_string_len;
 
 	size_t 		tls_pointer	= 0;
@@ -195,7 +218,8 @@ uint8_t check_tls13(pfwl_state_t *state, const unsigned char *tls_data, size_t t
 	tls_pointer += 2;
 
 	/* Build JA3 string */
-	ja3_string_len = sprintf(ja3_string, "%d,", tls_version);
+	ja3_string_len = 0;
+	ja3_append(ja3_string, &ja3_string_len, "%d,", tls_version);
 
 	if (handshake_type == 1) { /* We only inspect client hello which has a type equal to 1 */	
 		/* skipping random data 32 bytes */
@@ -214,12 +238,12 @@ uint8_t check_tls13(pfwl_state_t *state, const unsigned char *tls_data, size_t t
 			if(is_grease(cipher_suite)) {
 				continue; // skip grease value
 			}
-			ja3_string_len += sprintf(ja3_string + ja3_string_len, "%d-", cipher_suite);
+			ja3_append(ja3_string, &ja3_string_len, "%d-", cipher_suite);
 		}
 		if (cipher_suite_len) {
 			ja3_string_len--; //remove last dash (-) from ja3_string
 		}
-		ja3_string_len += sprintf(ja3_string + ja3_string_len, ",");
+		ja3_append(ja3_string, &ja3_string_len, ",");
 		tls_pointer += cipher_suite_len;
 
 		/* compression methods length */
@@ -238,7 +262,7 @@ uint8_t check_tls13(pfwl_state_t *state, const unsigned char *tls_data, size_t t
 
 		/* lets iterate over the exention list */
 		tls13_parse_extensions(state, ext_data, ext_len, pkt_info, flow_info_private, ja3_string, &ja3_string_len);
-		ja3_string_len += sprintf(ja3_string + ja3_string_len, ",,");
+		ja3_append(ja3_string, &ja3_string_len, ",,");
 	}
 	//printf("JA3 String %s\n", ja3_string);
         char *md5sum = state->scratchpad + state->scratchpad_next_byte;

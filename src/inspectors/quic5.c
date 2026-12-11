@@ -416,12 +416,20 @@ uint8_t check_quic5(pfwl_state_t *state, const unsigned char *app_data,
 
 			quic_info.dst_conn_id_len = app_data[quic_info.header_len];
 			quic_info.header_len++; //1 byte destionation connection length 
+			if(quic_info.dst_conn_id_len > MAX_CONNECTION_ID_LENGTH ||
+					quic_info.header_len + quic_info.dst_conn_id_len + 1 > data_length) {
+				return PFWL_PROTOCOL_NO_MATCHES;
+			}
 
 			memcpy(quic_info.dst_conn_id, &app_data[quic_info.header_len], quic_info.dst_conn_id_len);
 			quic_info.header_len = quic_info.header_len + quic_info.dst_conn_id_len; /* destination connection id length */
 
 			quic_info.src_conn_id_len = app_data[quic_info.header_len];
 			quic_info.header_len++; //1 byte source connection length 
+			if(quic_info.src_conn_id_len > MAX_CONNECTION_ID_LENGTH ||
+					quic_info.header_len + quic_info.src_conn_id_len > data_length) {
+				return PFWL_PROTOCOL_NO_MATCHES;
+			}
 
 			memcpy(quic_info.src_conn_id, &app_data[quic_info.header_len], quic_info.src_conn_id_len);
 			quic_info.header_len = quic_info.header_len + quic_info.src_conn_id_len; /* source connection id length */ 	
