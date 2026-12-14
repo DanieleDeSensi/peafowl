@@ -38,6 +38,21 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Bounded access helpers: the packet is NOT NUL terminated and carries no slack. */
+#define SIPB(p, rem, K) \
+  ((size_t)(K) < (size_t)(rem) ? ((const unsigned char *)(p))[(K)] : 0)
+static inline int sip_atoi(const unsigned char *s, size_t avail) {
+  char b[16];
+  size_t n = avail < sizeof(b) - 1 ? avail : sizeof(b) - 1;
+  memcpy(b, s, n);
+  b[n] = '\0';
+  return atoi(b);
+}
+static inline int sip_prefix(const void *p, size_t avail, const char *lit,
+                             size_t n) {
+  return avail >= n && !memcmp(p, lit, n);
+}
+
 #define SIP_REQUEST 1
 #define SIP_REPLY 2
 
@@ -287,6 +302,9 @@ uint8_t set_hname(pfwl_field_t *hname, int len, const unsigned char *s) {
     return 0;
   }
 
+  if (len < 0) {
+    len = 0; // the line is shorter than the header name: empty value
+  }
   end = s + len;
   for (; s < end; s++) {
     len--;
@@ -296,6 +314,9 @@ uint8_t set_hname(pfwl_field_t *hname, int len, const unsigned char *s) {
     }
   }
 
+  if (len < 0) {
+    len = 0; // the trimming above removed more than the value held
+  }
   hname->present = 1;
   hname->basic.string.value = s;
   hname->basic.string.length = len;
@@ -389,7 +410,8 @@ int parseSdpCLine(pfwl_sip_miprtcp_t *mp, const unsigned char *data,
       mp->media_ip.present = 1;
       mp->media_ip.basic.string.value =
           (const unsigned char *) (char *) data + last_offset + 1;
-      mp->media_ip.basic.string.length = len - last_offset - 3;
+      mp->media_ip.basic.string.length =
+          len > (size_t) last_offset + 3 ? len - last_offset - 3 : 0;
       if (mp->rtcp_ip.basic.string.length == 0) {
         mp->rtcp_ip.present = 1;
         mp->rtcp_ip.basic.string.length = mp->media_ip.basic.string.length;
@@ -499,7 +521,8 @@ int parseSdpALine(pfwl_sip_miprtcp_t *mp, const unsigned char *data,
       mp->rtcp_ip.present = 1;
       mp->rtcp_ip.basic.string.value =
           (const unsigned char *) (const char *) data + last_offset + 1;
-      mp->rtcp_ip.basic.string.length = len - last_offset - 3;
+      mp->rtcp_ip.basic.string.length =
+          len > (size_t) last_offset + 3 ? len - last_offset - 3 : 0;
       st = ST_END;
       return 1;
 
@@ -567,8 +590,8 @@ int addMediaObject(pfwl_sip_miprtcpstatic_t *mp, pfwl_field_t *mediaIp,
   return 1;
 }
 
-int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
-             int contentLength) {
+int parseSdp(const unsigned char *body, size_t body_len,
+             pfwl_sip_internal_information_t *psip, int contentLength) {
   const unsigned char *c, *tmp;
   int offset, last_offset;
 
@@ -607,9 +630,9 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
 
   memset(&tmpmp, 0, sizeof(pfwl_sip_miprtcp_t));
 
-  for (; *c; c++) {
+  for (; (size_t)(c - body) < body_len && *c; c++) {
     /* END MESSAGE and START BODY */
-    if (*c == '\r' && *(c + 1) == '\n') { /* end of this line */
+    if (*c == '\r' && (size_t)(c + 1 - body) < body_len && *(c + 1) == '\n') { /* end of this line */
       //*c = '\0';
       last_offset = offset;
       offset = (c + 2) - body;
@@ -618,20 +641,20 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
         break;
 
       tmp = (const unsigned char *) (body + last_offset);
-      if (strlen((const char *) tmp) < 4)
+      if (strnlen((const char *) tmp, body_len - last_offset) < 4)
         continue;
 
       /* c=IN IP4 10.0.0.1 */
       if ((*tmp == 'c' && *(tmp + 1) == '=')) {
         if (cline == 0) {
-          parseSdpCLine(&tmpmp, tmp + 2, (offset - last_offset - 2));
+          parseSdpCLine(&tmpmp, tmp + 2, offset - last_offset > 2 ? offset - last_offset - 2 : 0);
           cline++;
         }
       }
       /* a=rtcp:53020 IN IP4 126.16.64.4 */
       else if ((*tmp == 'a' && *(tmp + 1) == '=') &&
-               !memcmp(tmp + 2, "rtcp:", 5)) {
-        parseSdpALine(&tmpmp, tmp + 7, (offset - last_offset - 7));
+               sip_prefix(tmp + 2, body_len - last_offset - 2, "rtcp:", 5)) {
+        parseSdpALine(&tmpmp, tmp + 7, offset - last_offset > 7 ? offset - last_offset - 7 : 0);
       }
     }
   }
@@ -657,9 +680,9 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
   last_offset = 0;
   offset = 0;
 
-  for (; *c; c++) {
+  for (; (size_t)(c - body) < body_len && *c; c++) {
     /* END MESSAGE and START BODY */
-    if (*c == '\r' && *(c + 1) == '\n') { /* end of this line */
+    if (*c == '\r' && (size_t)(c + 1 - body) < body_len && *(c + 1) == '\n') { /* end of this line */
       //*c = '\0';
       last_offset = offset;
       offset = (c + 2) - body;
@@ -677,14 +700,14 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
         return -1;
       }
 
-      if (strlen((const char *) tmp) < 4)
+      if (strnlen((const char *) tmp, body_len - last_offset) < 4)
         continue;
 
       /* m=audio 3000 RTP/AVP 8 0 18 101 */
       if ((*tmp == 'm' && *(tmp + 1) == '=')) {
         memset(&tmpport, 0, sizeof(pfwl_sip_miprtcp_t));
 
-        parseSdpMLine(&tmpport, tmp + 2, (offset - last_offset - 2));
+        parseSdpMLine(&tmpport, tmp + 2, offset - last_offset > 2 ? offset - last_offset - 2 : 0);
         mline++;
 
         addMediaObject(&psip->mrp[psip->mrp_size], &tmpmp.media_ip,
@@ -693,11 +716,11 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
       }
       /* a=rtcp:53020 IN IP4 126.16.64.4 */
       else if ((*tmp == 'a' && *(tmp + 1) == '=') &&
-               !memcmp(tmp + 2, "rtpmap:", 7)) {
+               sip_prefix(tmp + 2, body_len - last_offset - 2, "rtpmap:", 7)) {
         if (psip->cdm_count >= PFWL_SIP_MAX_MEDIA_HOSTS)
           break;
         cdm = &psip->cdm[psip->cdm_count];
-        parseSdpARtpMapLine(cdm, tmp + 9, (offset - last_offset - 7));
+        parseSdpARtpMapLine(cdm, tmp + 9, offset - last_offset > 9 ? offset - last_offset - 9 : 0);
         psip->cdm_count++;
       }
     }
@@ -711,7 +734,7 @@ int parseSdp(const unsigned char *body, pfwl_sip_internal_information_t *psip,
 
 int parseVQRtcpXR(pfwl_state_t *state,
                   pfwl_flow_info_private_t* flow_info_private,
-                  const unsigned char *body,
+                  const unsigned char *body, size_t body_len,
                   pfwl_sip_internal_information_t *psip,
                   pfwl_field_t *extracted_fields_sip) {
   const unsigned char *c, *tmp;
@@ -721,21 +744,21 @@ int parseVQRtcpXR(pfwl_state_t *state,
   last_offset = 0;
   offset = 0;
 
-  for (; *c; c++) {
+  for (; (size_t)(c - body) < body_len && *c; c++) {
     /* END MESSAGE and START BODY */
-    if (*c == '\r' && *(c + 1) == '\n') { /* end of this line */
+    if (*c == '\r' && (size_t)(c + 1 - body) < body_len && *(c + 1) == '\n') { /* end of this line */
       //*c = '\0';
       last_offset = offset;
       offset = (c + 2) - body;
       tmp = (body + last_offset);
 
-      if (strlen((const char *) tmp) < 4)
+      if (strnlen((const char *) tmp, body_len - last_offset) < 4)
         continue;
 
       /* CallID: */      
       if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_RTCPXR_CALLID)) {
-        if (*tmp == 'C' && *(tmp + 4) == 'I' &&
-            *(tmp + RTCPXR_CALLID_LEN) == ':') {
+        if (*tmp == 'C' && SIPB(tmp, body_len - last_offset, 4) == 'I' &&
+            SIPB(tmp, body_len - last_offset, RTCPXR_CALLID_LEN) == ':') {
           set_hname(&(extracted_fields_sip[PFWL_FIELDS_L7_SIP_RTCPXR_CALLID]),
                     (offset - last_offset - RTCPXR_CALLID_LEN),
                     tmp + RTCPXR_CALLID_LEN);
@@ -749,47 +772,49 @@ int parseVQRtcpXR(pfwl_state_t *state,
 }
 
 pfwl_sip_method_t getMethodType(const char *s, size_t len) {
-  if ((*s == 'I' || *s == 'i') && !memcmp(s, INVITE_METHOD, INVITE_LEN)) {
+  if (len == 0) {
+    return UNKNOWN;
+  } else if ((*s == 'I' || *s == 'i') && sip_prefix(s, len, INVITE_METHOD, INVITE_LEN)) {
     return INVITE;
-  } else if ((*s == 'A' || *s == 'a') && !memcmp(s, ACK_METHOD, ACK_LEN)) {
+  } else if ((*s == 'A' || *s == 'a') && sip_prefix(s, len, ACK_METHOD, ACK_LEN)) {
     return ACK;
   } else if ((*s == 'R' || *s == 'r') &&
-             !memcmp(s, REGISTER_METHOD, REGISTER_LEN)) {
+             sip_prefix(s, len, REGISTER_METHOD, REGISTER_LEN)) {
     return REGISTER;
-  } else if ((*s == 'B' || *s == 'b') && !memcmp(s, BYE_METHOD, BYE_LEN)) {
+  } else if ((*s == 'B' || *s == 'b') && sip_prefix(s, len, BYE_METHOD, BYE_LEN)) {
     return BYE;
   } else if ((*s == 'C' || *s == 'c') &&
-             !memcmp(s, CANCEL_METHOD, CANCEL_LEN)) {
+             sip_prefix(s, len, CANCEL_METHOD, CANCEL_LEN)) {
     return CANCEL;
-  } else if ((*s == 'P' || *s == 'p') && !memcmp(s, PRACK_METHOD, PRACK_LEN)) {
+  } else if ((*s == 'P' || *s == 'p') && sip_prefix(s, len, PRACK_METHOD, PRACK_LEN)) {
     return PRACK;
   } else if ((*s == 'O' || *s == 'o') &&
-             !memcmp(s, OPTIONS_METHOD, OPTIONS_LEN)) {
+             sip_prefix(s, len, OPTIONS_METHOD, OPTIONS_LEN)) {
     return OPTIONS;
   } else if ((*s == 'U' || *s == 'u') &&
-             !memcmp(s, UPDATE_METHOD, UPDATE_LEN)) {
+             sip_prefix(s, len, UPDATE_METHOD, UPDATE_LEN)) {
     return UPDATE;
-  } else if ((*s == 'R' || *s == 'r') && !memcmp(s, REFER_METHOD, REFER_LEN)) {
+  } else if ((*s == 'R' || *s == 'r') && sip_prefix(s, len, REFER_METHOD, REFER_LEN)) {
     return REFER;
-  } else if ((*s == 'I' || *s == 'i') && !memcmp(s, INFO_METHOD, INFO_LEN)) {
+  } else if ((*s == 'I' || *s == 'i') && sip_prefix(s, len, INFO_METHOD, INFO_LEN)) {
     return INFO;
   } else if ((*s == 'P' || *s == 'p') &&
-             !memcmp(s, PUBLISH_METHOD, PUBLISH_LEN)) {
+             sip_prefix(s, len, PUBLISH_METHOD, PUBLISH_LEN)) {
     return PUBLISH;
   } else if ((*s == 'S' || *s == 's') &&
-             !memcmp(s, SUBSCRIBE_METHOD, SUBSCRIBE_LEN)) {
+             sip_prefix(s, len, SUBSCRIBE_METHOD, SUBSCRIBE_LEN)) {
     return SUBSCRIBE;
   } else if ((*s == 'M' || *s == 'm') &&
-             !memcmp(s, MESSAGE_METHOD, MESSAGE_LEN)) {
+             sip_prefix(s, len, MESSAGE_METHOD, MESSAGE_LEN)) {
     return MESSAGE;
   } else if ((*s == 'N' || *s == 'n') &&
-             !memcmp(s, NOTIFY_METHOD, NOTIFY_LEN)) {
+             sip_prefix(s, len, NOTIFY_METHOD, NOTIFY_LEN)) {
     return NOTIFY;
   } else if ((*s == 'R' || *s == 'r') &&
-             !memcmp(s, RESPONSE_METHOD, RESPONSE_LEN)) {
+             sip_prefix(s, len, RESPONSE_METHOD, RESPONSE_LEN)) {
     return RESPONSE;
   } else if ((*s == 'S' || *s == 's') &&
-             !memcmp(s, SERVICE_METHOD, SERVICE_LEN)) {
+             sip_prefix(s, len, SERVICE_METHOD, SERVICE_LEN)) {
     return SERVICE;
   } else {
     return UNKNOWN;
@@ -801,7 +826,7 @@ uint8_t splitCSeq(pfwl_sip_internal_information_t *sipStruct, const char *s,
   char *pch;
   int mylen;
 
-  if ((pch = strchr(s, ' ')) != NULL) {
+  if ((pch = memchr(s, ' ', len)) != NULL) {
     mylen = pch - s + 1;
 
     pch++;
@@ -810,10 +835,10 @@ uint8_t splitCSeq(pfwl_sip_internal_information_t *sipStruct, const char *s,
         &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_CSEQ_METHOD_STRING]);
     cSeqMethodString->present = 1;
     cSeqMethodString->basic.string.value = (const unsigned char *) pch;
-    cSeqMethodString->basic.string.length = (len - mylen);
+    cSeqMethodString->basic.string.length = (len - mylen);  // mylen <= len: pch lies inside s[0,len)
 
     sipStruct->cSeqMethod = getMethodType(pch++, (len - mylen));
-    sipStruct->cSeqNumber = atoi(s);
+    sipStruct->cSeqNumber = sip_atoi((const unsigned char *) s, len);
 
     return 1;
   }
@@ -824,7 +849,6 @@ int light_parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info
                         const unsigned char *app_data, uint32_t data_length,
                         pfwl_sip_internal_information_t *psip,
                         pfwl_field_t *extracted_fields_sip) {
-  unsigned int new_len = data_length;
   int header_offset = 0;
 
   psip->contentLength = 0;
@@ -833,7 +857,8 @@ int light_parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info
     return PFWL_PROTOCOL_NO_MATCHES;
   }
 
-  if (!memcmp("SIP/2.0 ", app_data, 8)) {
+  const unsigned char *const end = app_data + data_length;
+  if (sip_prefix(app_data, data_length, "SIP/2.0 ", 8)) {
     psip->isRequest = 0;
   }else{
     psip->isRequest = 1;
@@ -843,14 +868,15 @@ int light_parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info
 
   c = app_data;
 
-  for (; *c && c - app_data < new_len; c++) {
+  for (; c < end && *c; c++) {
     /* END of Request line and START of all other headers */
-    if (*c == '\r' && *(c + 1) == '\n') { /* end of this line */
+    if (*c == '\r' && c + 1 < end && *(c + 1) == '\n') { /* end of this line */
 
       last_offset = offset;
       offset = (c + 2) - app_data;
 
       tmp = (app_data + last_offset);
+      const size_t rem = end - tmp; // bytes available from the line start
 
       /* BODY */
       if ((offset - last_offset) == 2) {
@@ -863,12 +889,12 @@ int light_parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info
         break;
       }
 
-      if ((*tmp == 'i' && *(tmp + 1) == ':') ||
+      if ((*tmp == 'i' && SIPB(tmp, rem, 1) == ':') ||
           ((*tmp == 'C' || *tmp == 'c') &&
-           (*(tmp + 5) == 'I' || *(tmp + 5) == 'i') &&
-           *(tmp + CALLID_LEN) == ':')) {
+           (SIPB(tmp, rem, 5) == 'I' || SIPB(tmp, rem, 5) == 'i') &&
+           SIPB(tmp, rem, CALLID_LEN) == ':')) {
         psip->hasCallid = 1;
-        if (*(tmp + 1) == ':')
+        if (SIPB(tmp, rem, 1) == ':')
           header_offset = 1;
         else
           header_offset = CALLID_LEN;
@@ -880,16 +906,18 @@ int light_parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info
                     tmp + CALLID_LEN);
         }
         continue;
-      } else if ((*tmp == 'l' && *(tmp + 1) == ':') ||
+      } else if ((*tmp == 'l' && SIPB(tmp, rem, 1) == ':') ||
                  ((*tmp == 'C' || *tmp == 'c') &&
-                  (*(tmp + 8) == 'L' || *(tmp + 8) == 'l') &&
-                  *(tmp + CONTENTLENGTH_LEN) == ':')) {
-        if (*(tmp + 1) == ':')
+                  (SIPB(tmp, rem, 8) == 'L' || SIPB(tmp, rem, 8) == 'l') &&
+                  SIPB(tmp, rem, CONTENTLENGTH_LEN) == ':')) {
+        if (SIPB(tmp, rem, 1) == ':')
           header_offset = 1;
         else
           header_offset = CONTENTLENGTH_LEN;
 
-        psip->contentLength = atoi((const char *) tmp + header_offset + 1);
+        psip->contentLength =
+            sip_atoi((const unsigned char *) tmp + header_offset + 1,
+                     rem > (size_t) header_offset + 1 ? rem - header_offset - 1 : 0);
         continue;
       }
     }
@@ -924,11 +952,12 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
   const unsigned char *c;
   const char *tmp;
 
+  const unsigned char *const end = app_data + data_length;
   c = app_data;
 
   /* Request/Response line */
-  for (; *c && c - app_data < data_length; c++) {
-    if (*c == '\n' && *(c - 1) == '\r') {
+  for (; c < end && *c; c++) {
+    if (*c == '\n' && c > app_data && *(c - 1) == '\r') {
       offset = (c + 1) - app_data;
       break;
     }
@@ -942,49 +971,55 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
 
   tmp = (const char *) app_data;
 
-  if (!memcmp("SIP/2.0 ", tmp, 8)) {
+  if (sip_prefix(tmp, data_length, "SIP/2.0 ", 8)) {
     sip_info->isRequest = 0;
     // Extract Response code's reason
     const char *reason = tmp + 12;
-    for (; *reason; reason++) {
+    if (reason > (const char *) end) {
+      reason = (const char *) end;
+    }
+    for (; reason < (const char *) end && *reason; reason++) {
       if (*reason == '\n' && *(reason - 1) == '\r') {
         break;
       }
     }
     // TODO: Check if reason/responsecode are valid!
-    sip_info->responseCode = atoi((const char *) tmp + 8);    
+    sip_info->responseCode =
+        sip_atoi((const unsigned char *) tmp + 8, data_length - 8);    
 
-    if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_REASON)) {
+    if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_REASON) &&
+        (const char *) end - tmp >= 13) {
       pfwl_field_t *reasonField =
           &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_REASON]);
       reasonField->present = 1;
       reasonField->basic.string.value = (const unsigned char *) tmp + 12;
-      reasonField->basic.string.length = reason - (tmp + 13);
+      reasonField->basic.string.length =
+          (reason > tmp + 13) ? (size_t)(reason - (tmp + 13)) : 0;
     }
   } else {
     sip_info->isRequest = 1;
 
-    if (!memcmp(tmp, INVITE_METHOD, INVITE_LEN)) {
+    if (sip_prefix(tmp, data_length, INVITE_METHOD, INVITE_LEN)) {
       sip_info->methodType = INVITE;
       // allowRequest =    ;
       allowPai = 1;
-    } else if (!memcmp(tmp, ACK_METHOD, ACK_LEN))
+    } else if (sip_prefix(tmp, data_length, ACK_METHOD, ACK_LEN))
       sip_info->methodType = ACK;
-    else if (!memcmp(tmp, BYE_METHOD, BYE_LEN))
+    else if (sip_prefix(tmp, data_length, BYE_METHOD, BYE_LEN))
       sip_info->methodType = BYE;
-    else if (!memcmp(tmp, CANCEL_METHOD, CANCEL_LEN))
+    else if (sip_prefix(tmp, data_length, CANCEL_METHOD, CANCEL_LEN))
       sip_info->methodType = CANCEL;
-    else if (!memcmp(tmp, OPTIONS_METHOD, OPTIONS_LEN))
+    else if (sip_prefix(tmp, data_length, OPTIONS_METHOD, OPTIONS_LEN))
       sip_info->methodType = OPTIONS;
-    else if (!memcmp(tmp, REGISTER_METHOD, REGISTER_LEN))
+    else if (sip_prefix(tmp, data_length, REGISTER_METHOD, REGISTER_LEN))
       sip_info->methodType = REGISTER;
-    else if (!memcmp(tmp, PRACK_METHOD, PRACK_LEN))
+    else if (sip_prefix(tmp, data_length, PRACK_METHOD, PRACK_LEN))
       sip_info->methodType = PRACK;
-    else if (!memcmp(tmp, SUBSCRIBE_METHOD, SUBSCRIBE_LEN))
+    else if (sip_prefix(tmp, data_length, SUBSCRIBE_METHOD, SUBSCRIBE_LEN))
       sip_info->methodType = SUBSCRIBE;
-    else if (!memcmp(tmp, NOTIFY_METHOD, NOTIFY_LEN))
+    else if (sip_prefix(tmp, data_length, NOTIFY_METHOD, NOTIFY_LEN))
       sip_info->methodType = NOTIFY;
-    else if (!memcmp(tmp, PUBLISH_METHOD, PUBLISH_LEN)) {
+    else if (sip_prefix(tmp, data_length, PUBLISH_METHOD, PUBLISH_LEN)) {
       sip_info->methodType = PUBLISH;
       /* we need via and contact */
       if (type == PFWL_DISSECTOR_ACCURACY_HIGH) {
@@ -993,13 +1028,13 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
         // allowRequest = 1;
       }
 
-    } else if (!memcmp(tmp, INFO_METHOD, INFO_LEN))
+    } else if (sip_prefix(tmp, data_length, INFO_METHOD, INFO_LEN))
       sip_info->methodType = INFO;
-    else if (!memcmp(tmp, REFER_METHOD, REFER_LEN))
+    else if (sip_prefix(tmp, data_length, REFER_METHOD, REFER_LEN))
       sip_info->methodType = REFER;
-    else if (!memcmp(tmp, MESSAGE_METHOD, MESSAGE_LEN))
+    else if (sip_prefix(tmp, data_length, MESSAGE_METHOD, MESSAGE_LEN))
       sip_info->methodType = MESSAGE;
-    else if (!memcmp(tmp, UPDATE_METHOD, UPDATE_LEN))
+    else if (sip_prefix(tmp, data_length, UPDATE_METHOD, UPDATE_LEN))
       sip_info->methodType = UPDATE;
     else {
       return PFWL_PROTOCOL_NO_MATCHES;
@@ -1009,14 +1044,14 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
         pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_REQUEST_URI) ||
         pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_RURI_USER) ||
         pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_RURI_DOMAIN)) {
-      if ((pch = strchr(tmp + 1, ' ')) != NULL) {
+      if ((pch = memchr(tmp + 1, ' ', (const char *) end - (tmp + 1))) != NULL) {
         pfwl_field_t *methodString =
             &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_METHOD]);
         methodString->present = 1;
         methodString->basic.string.value = (const unsigned char *) tmp;
         methodString->basic.string.length = (pch - tmp);
 
-        if ((ped = strchr(pch + 1, ' ')) != NULL) {
+        if ((ped = memchr(pch + 1, ' ', (const char *) end - (pch + 1))) != NULL) {
           pfwl_field_t *requestURI =
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_REQUEST_URI]);
           requestURI->present = 1;
@@ -1038,31 +1073,32 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
   c = app_data + offset;
   int contentLength = 0;
 
-  for (; *c && c - app_data < data_length; c++) {
+  for (; c < end && *c; c++) {
     /* END of Request line and START of all other headers */
-    if (*c == '\r' && *(c + 1) == '\n') { /* end of this line */
+    if (*c == '\r' && c + 1 < end && *(c + 1) == '\n') { /* end of this line */
 
       last_offset = offset;
       offset = (c + 2) - app_data;
 
       tmp = ((const char *) app_data + last_offset);
+      const size_t rem = end - (const unsigned char *) tmp;
 
       /* BODY */
       if (contentLength > 0 && (offset - last_offset) == 2) {
         if (sip_info->hasSdp) {
-          parseSdp(c, sip_info, contentLength);
+          parseSdp(c, end - c, sip_info, contentLength);
         } else if (sip_info->hasVqRtcpXR) {
-          parseVQRtcpXR(state, flow_info_private, c, sip_info, extracted_fields_sip);
+          parseVQRtcpXR(state, flow_info_private, c, end - c, sip_info, extracted_fields_sip);
         }
         break;
       }
 
-      if ((*tmp == 'i' && *(tmp + 1) == ':') ||
+      if ((*tmp == 'i' && SIPB(tmp, rem, 1) == ':') ||
           ((*tmp == 'C' || *tmp == 'c') &&
-           (*(tmp + 5) == 'I' || *(tmp + 5) == 'i') &&
-           *(tmp + CALLID_LEN) == ':')) {
+           (SIPB(tmp, rem, 5) == 'I' || SIPB(tmp, rem, 5) == 'i') &&
+           SIPB(tmp, rem, CALLID_LEN) == ':')) {
         sip_info->hasCallid = 1;
-        if (*(tmp + 1) == ':')
+        if (SIPB(tmp, rem, 1) == ':')
           header_offset = 1;
         else
           header_offset = CALLID_LEN;
@@ -1075,20 +1111,22 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
         continue;
       }
       /* Content-Length */
-      if ((*tmp == 'l' && *(tmp + 1) == ':') ||
+      if ((*tmp == 'l' && SIPB(tmp, rem, 1) == ':') ||
           ((*tmp == 'C' || *tmp == 'c') &&
-           (*(tmp + 8) == 'L' || *(tmp + 8) == 'l') &&
-           *(tmp + CONTENTLENGTH_LEN) == ':')) {
-        if (*(tmp + 1) == ':')
+           (SIPB(tmp, rem, 8) == 'L' || SIPB(tmp, rem, 8) == 'l') &&
+           SIPB(tmp, rem, CONTENTLENGTH_LEN) == ':')) {
+        if (SIPB(tmp, rem, 1) == ':')
           header_offset = 1;
         else
           header_offset = CONTENTLENGTH_LEN;
 
-        contentLength = atoi(tmp + header_offset + 1);
+        contentLength =
+            sip_atoi((const unsigned char *) tmp + header_offset + 1,
+                     rem > (size_t) header_offset + 1 ? rem - header_offset - 1 : 0);
         continue;
       } else if ((*tmp == 'C' || *tmp == 'c') &&
-                 (*(tmp + 1) == 'S' || *(tmp + 1) == 's') &&
-                 *(tmp + CSEQ_LEN) == ':') {
+                 (SIPB(tmp, rem, 1) == 'S' || SIPB(tmp, rem, 1) == 's') &&
+                 SIPB(tmp, rem, CSEQ_LEN) == ':') {
         sip_info->hasCseq = 1;
         if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_CSEQ) ||
             pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_CSEQ_METHOD_STRING)) {
@@ -1100,44 +1138,50 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
         }
       }
       /* content type  Content-Type: application/sdp  CONTENTTYPE_LEN */
-      else if (((*tmp == 'C' || *tmp == 'c') && (*(tmp + 7) == '-') &&
-                (*(tmp + 8) == 't' || *(tmp + 8) == 'T') &&
-                *(tmp + CONTENTTYPE_LEN) == ':')) {
-        if (*(tmp + CONTENTTYPE_LEN + 1) == ' ')
+      else if (((*tmp == 'C' || *tmp == 'c') && (SIPB(tmp, rem, 7) == '-') &&
+                (SIPB(tmp, rem, 8) == 't' || SIPB(tmp, rem, 8) == 'T') &&
+                SIPB(tmp, rem, CONTENTTYPE_LEN) == ':')) {
+        if (SIPB(tmp, rem, CONTENTTYPE_LEN + 1) == ' ')
           header_offset = 1;
         else
           header_offset = 0;
 
-        if (!strncmp((tmp + CONTENTTYPE_LEN + 13 + header_offset), "vq-rtcpxr",
-                     9)) {
+        if (sip_prefix(tmp + CONTENTTYPE_LEN + 13 + header_offset,
+                       rem > (size_t) CONTENTTYPE_LEN + 13 + header_offset
+                           ? rem - CONTENTTYPE_LEN - 13 - header_offset : 0,
+                       "vq-rtcpxr", 9)) {
           sip_info->hasVqRtcpXR = 1;
-        } else if (!memcmp((tmp + CONTENTTYPE_LEN + 13 + header_offset), "sdp",
-                           3)) {
+        } else if (sip_prefix(tmp + CONTENTTYPE_LEN + 13 + header_offset,
+                              rem > (size_t) CONTENTTYPE_LEN + 13 + header_offset
+                                  ? rem - CONTENTTYPE_LEN - 13 - header_offset : 0,
+                              "sdp", 3)) {
           sip_info->hasSdp = 1;
-        } else if (!memcmp((tmp + CONTENTTYPE_LEN + header_offset + 1),
-                           "multipart/mixed", 15)) {
+        } else if (sip_prefix(tmp + CONTENTTYPE_LEN + header_offset + 1,
+                              rem > (size_t) CONTENTTYPE_LEN + header_offset + 1
+                                  ? rem - CONTENTTYPE_LEN - header_offset - 1 : 0,
+                              "multipart/mixed", 15)) {
           sip_info->hasSdp = 1;
         }
 
         continue;
       } else if (parseVIA && ((*tmp == 'V' || *tmp == 'v') &&
-                              (*(tmp + 1) == 'I' || *(tmp + 1) == 'i') &&
-                              *(tmp + VIA_LEN) == ':')) {
+                              (SIPB(tmp, rem, 1) == 'I' || SIPB(tmp, rem, 1) == 'i') &&
+                              SIPB(tmp, rem, VIA_LEN) == ':')) {
         if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_VIA)) {
           pfwl_field_t *via = &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_VIA]);
           set_hname(via, (offset - last_offset - VIA_LEN),
                     (unsigned char *) tmp + VIA_LEN);
         }
         continue;
-      } else if (parseContact && ((*tmp == 'm' && *(tmp + 1) == ':') ||
+      } else if (parseContact && ((*tmp == 'm' && SIPB(tmp, rem, 1) == ':') ||
                                   ((*tmp == 'C' || *tmp == 'c') &&
-                                   (*(tmp + 5) == 'C' || *(tmp + 5) == 'c') &&
-                                   *(tmp + CONTACT_LEN) == ':'))) {
+                                   (SIPB(tmp, rem, 5) == 'C' || SIPB(tmp, rem, 5) == 'c') &&
+                                   SIPB(tmp, rem, CONTACT_LEN) == ':'))) {
         if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_CONTACT_URI)) {
           pfwl_field_t *contactURI =
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_CONTACT_URI]);
 
-          if (*(tmp + 1) == ':')
+          if (SIPB(tmp, rem, 1) == ':')
             header_offset = 1;
           else
             header_offset = CONTACT_LEN;
@@ -1146,10 +1190,10 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
                     (unsigned char *) tmp + header_offset);
         }
         continue;
-      } else if ((*tmp == 'f' && *(tmp + 1) == ':') ||
+      } else if ((*tmp == 'f' && SIPB(tmp, rem, 1) == ':') ||
                  ((*tmp == 'F' || *tmp == 'f') &&
-                  (*(tmp + 3) == 'M' || *(tmp + 3) == 'm') &&
-                  *(tmp + FROM_LEN) == ':')) {
+                  (SIPB(tmp, rem, 3) == 'M' || SIPB(tmp, rem, 3) == 'm') &&
+                  SIPB(tmp, rem, FROM_LEN) == ':')) {
         sip_info->hasFrom = 1;
         if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_FROM_URI) ||
             pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_FROM_TAG) ||
@@ -1163,7 +1207,7 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_FROM_USER]);
           pfwl_field_t *fromDomain =
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_FROM_DOMAIN]);
-          if (*(tmp + 1) == ':')
+          if (SIPB(tmp, rem, 1) == ':')
             header_offset = 1;
           else
             header_offset = FROM_LEN;
@@ -1180,8 +1224,8 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
         }
 
         continue;
-      } else if ((*tmp == 't' && *(tmp + 1) == ':') ||
-                 ((*tmp == 'T' || *tmp == 't') && *(tmp + TO_LEN) == ':')) {
+      } else if ((*tmp == 't' && SIPB(tmp, rem, 1) == ':') ||
+                 ((*tmp == 'T' || *tmp == 't') && SIPB(tmp, rem, TO_LEN) == ':')) {
         sip_info->hasTo = 1;
         if (pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_TO_URI) ||
             pfwl_protocol_field_required(state, flow_info_private, PFWL_FIELDS_L7_SIP_TO_TAG) ||
@@ -1195,7 +1239,7 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_TO_USER]);
           pfwl_field_t *toDomain =
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_TO_DOMAIN]);
-          if (*(tmp + 1) == ':')
+          if (SIPB(tmp, rem, 1) == ':')
             header_offset = 1;
           else
             header_offset = TO_LEN;
@@ -1225,9 +1269,9 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
           pfwl_field_t *paiDomain =
               &(extracted_fields_sip[PFWL_FIELDS_L7_SIP_PAI_DOMAIN]);
           if (((*tmp == 'P' || *tmp == 'p') &&
-               (*(tmp + 2) == 'P' || *(tmp + 2) == 'p') &&
-               (*(tmp + 13) == 'i' || *(tmp + 13) == 'I') &&
-               *(tmp + PPREFERREDIDENTITY_LEN) == ':')) {
+               (SIPB(tmp, rem, 2) == 'P' || SIPB(tmp, rem, 2) == 'p') &&
+               (SIPB(tmp, rem, 13) == 'i' || SIPB(tmp, rem, 13) == 'I') &&
+               SIPB(tmp, rem, PPREFERREDIDENTITY_LEN) == ':')) {
             set_hname(pidURI, (offset - last_offset - PPREFERREDIDENTITY_LEN),
                       (unsigned char *) tmp + PPREFERREDIDENTITY_LEN);
 
@@ -1237,9 +1281,9 @@ uint8_t parse_message(pfwl_state_t *state, pfwl_flow_info_private_t *flow_info_p
 
             continue;
           } else if (((*tmp == 'P' || *tmp == 'p') &&
-                      (*(tmp + 2) == 'A' || *(tmp + 2) == 'a') &&
-                      (*(tmp + 13) == 'i' || *(tmp + 13) == 'I') &&
-                      *(tmp + PASSERTEDIDENTITY_LEN) == ':')) {
+                      (SIPB(tmp, rem, 2) == 'A' || SIPB(tmp, rem, 2) == 'a') &&
+                      (SIPB(tmp, rem, 13) == 'i' || SIPB(tmp, rem, 13) == 'I') &&
+                      SIPB(tmp, rem, PASSERTEDIDENTITY_LEN) == ':')) {
             set_hname(pidURI, (offset - last_offset - PASSERTEDIDENTITY_LEN),
                       (unsigned char *) tmp + PASSERTEDIDENTITY_LEN);
 

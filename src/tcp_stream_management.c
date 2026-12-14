@@ -293,8 +293,17 @@ static
      * segment. We check offset<=end because the received fragment
      * could overlap with the pool_head of the segments.
      **/
+    /**
+     * The stored head can start BEFORE this segment: in-order zero-length
+     * FIN/RST segments advance expected_seq_num without merging it. Then
+     * end - offset > payload_length and pkt_length below would wrap to
+     * ~4 GiB (memcpy'd into a buffer sized with the wrapped new_length), so
+     * such a stale head is not merged.
+     **/
     if (tracking->segments[direction] &&
-        tracking->segments[direction]->offset <= end) {
+        tracking->segments[direction]->offset <= end &&
+        end - tracking->segments[direction]->offset <=
+            dissection_info->l4.payload_length) {
       uint32_t overlap =
           end - tracking->segments[dissection_info->l4.direction]->offset;
       uint32_t pkt_length = dissection_info->l4.payload_length - overlap;

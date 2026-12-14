@@ -165,6 +165,20 @@ pfwl_status_t mc_pfwl_parse_L3_header(pfwl_state_t *state,
   }
 
   while (!stop) {
+#ifdef PFWL_ENABLE_L3_TRUNCATION_PROTECTION
+    /**
+     * Extension headers advance application_offset by an attacker-chosen
+     * 8 + len * 8 bytes after checking only their first bytes, so the offset
+     * can end up past the end of the datagram. Reject it here: otherwise
+     * length - application_offset below (and payload_length at the end)
+     * wrap around.
+     **/
+    if (unlikely(application_offset > length)) {
+      if (unlikely(pkt != p_pkt))
+        free(pkt);
+      return PFWL_ERROR_L3_PARSING;
+    }
+#endif
     switch (next_header) {
     case IPPROTO_HOPOPTS: { /* Hop by hop options */
 #ifdef PFWL_ENABLE_L3_TRUNCATION_PROTECTION
@@ -303,7 +317,8 @@ pfwl_status_t mc_pfwl_parse_L3_header(pfwl_state_t *state,
       version = 6;
       ip6 = (struct ip6_hdr *) (pkt + application_offset);
 #ifdef PFWL_ENABLE_L3_TRUNCATION_PROTECTION
-      if (unlikely(ntohs(ip6->ip6_ctlun.ip6_un1.ip6_un1_plen) +
+      if (unlikely(sizeof(struct ip6_hdr) > length - application_offset ||
+                   ntohs(ip6->ip6_ctlun.ip6_un1.ip6_un1_plen) +
                        sizeof(struct ip6_hdr) >
                    length - application_offset)) {
         if (unlikely(pkt != p_pkt))
